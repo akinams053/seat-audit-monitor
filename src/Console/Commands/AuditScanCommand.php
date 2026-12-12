@@ -1,6 +1,6 @@
 <?php
 
-// src/Console/Commands/AuditScanCommand.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Console/Commands/AuditScanCommand.php
 // 手动触发旧物品审计及固定军团 98588384 的 donation / 低价合同审计
 
 namespace Seat\SeatAuditMonitor\Console\Commands;
@@ -13,6 +13,7 @@ use Seat\SeatAuditMonitor\Jobs\AuditContractsJob;
 use Seat\SeatAuditMonitor\Jobs\AuditDonationsJob;
 use Seat\SeatAuditMonitor\Jobs\AuditMemberContractsJob;
 use Seat\SeatAuditMonitor\Jobs\AuditWalletTransactionsJob;
+use Seat\SeatAuditMonitor\Services\Audit\ContractReview;
 
 class AuditScanCommand extends Command
 {
@@ -53,7 +54,7 @@ class AuditScanCommand extends Command
             }
         }
 
-        // 旧 1.0 Job 完全保留原有调度与水位线语义。
+        // 旧审计仍同步运行；临时回扫独立于常规进度及待复查表。
         if ($type === 'wallet' || $type === 'all') {
             $this->info('开始' . AuditType::WalletTransactions->label() . '审计...');
             Bus::dispatchSync(new AuditWalletTransactionsJob());
@@ -67,23 +68,54 @@ class AuditScanCommand extends Command
             $this->info('开始' . AuditType::Contracts->label() . '审计...');
             Bus::dispatchSync(new AuditContractsJob($sinceOverride));
             $this->info(AuditType::Contracts->label() . '审计完成。');
+            if ($sinceOverride === null) {
+                $this->reportWaitingItems(AuditType::Contracts);
+            } else {
+                $this->warn('临时回扫不登记待查合同；物品仍在同步时，请在同步结束至少两分钟后重新回扫。');
+            }
         }
+
+        $donationBusy = false;
 
         // 新 2.0 Job 固定处理 98588384；是否实际执行由数据库配置的 enabled / audit_from 决定。
         if ($type === 'donations' || $type === 'all') {
-            $this->info('开始' . AuditType::IskDonations->label() . '审计（军团 98588384）...');
-            Bus::dispatchSync(new AuditDonationsJob());
-            $this->info(AuditType::IskDonations->label() . '审计完成。');
+            // 同步命令持锁处理所有批次。--type=all 时即使捐款正在运行，也继续独立的合同扫描。
+            $lock = AuditDonationsJob::scanLock();
+            if (! $lock->get()) {
+                $donationBusy = true;
+                $this->error('已有捐款扫描在排队或执行中，本次未启动捐款扫描。');
+            } else {
+                try {
+                    $this->info('开始' . AuditType::IskDonations->label() . '审计（军团 98588384）...');
+                    Bus::dispatchSync(new AuditDonationsJob());
+                    $this->info(AuditType::IskDonations->label() . '审计完成。');
+                } finally {
+                    $lock->release();
+                }
+            }
         }
 
         if ($type === 'member-contracts' || $type === 'all') {
             $this->info('开始' . AuditType::MemberContracts->label() . '审计（军团 98588384）...');
             Bus::dispatchSync(new AuditMemberContractsJob());
             $this->info(AuditType::MemberContracts->label() . '审计完成。');
+            $this->reportWaitingItems(AuditType::MemberContracts);
+        }
+
+        if ($donationBusy) {
+            return self::FAILURE;
         }
 
         $this->info('全部请求的审计任务完成。');
 
         return 0;
+    }
+
+    private function reportWaitingItems(AuditType $type): void
+    {
+        $waiting = ContractReview::waitingItems($type);
+        if ($waiting > 0) {
+            $this->warn('有 ' . $waiting . ' 份合同等待物品明细，下次常规扫描会复查。');
+        }
     }
 }

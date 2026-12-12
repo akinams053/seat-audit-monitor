@@ -17,7 +17,14 @@
 
 Web 端军团扫描和 Unknown 名称解析会投递队列任务；Web 与 queue worker/Horizon 必须使用同一共享 Cache。生产推荐 Redis，不应依赖 `array` 等进程内 Cache。
 
-Cache 只用于显示任务进度：失效、过期或浏览器关闭不会回滚 Job、cursor 或审计写入；也不能作为扫描任务去重或数据正确性的依据。请通过宿主 SeAT 的标准方式监控 worker/Horizon、失败任务和日志。
+网页进度保存在共享 Cache，每次更新后保留 30 分钟。关闭浏览器或进度过期不会撤销任务。捐款扫描另用共享原子锁阻止网页与 CLI 重复启动；数据库游标、事务及来源唯一索引保证审计一致性。
+
+### 捐款任务续跑
+
+- 网页使用默认队列。每次处理最多 500 组捐款，提交后延迟 1 秒重新排队，读到空批才标记完成。延迟和排队都计入首次投递起的 60 分钟期限。正常分页也会增加队列 attempts，不能按次数判定失败。
+- 普通异常间隔 10 秒，累计两次异常或单批硬超时后标记失败。宿主单次执行超时和 Redis `retry_after` 仍按宿主配置。失败时查看 `AuditDonationsJob` 和 `[seat-audit:donations]` 日志；比较 `last_started_at`、`last_succeeded_at` 与三段游标，部分批次成功不代表整轮完成。
+- 正常完成、跳过或最终失败会释放所属锁；异常退出时锁最长保留 65 分钟。确认失败原因并排除后，通过原入口重新提交，继续处理已提交游标之后的来源。不要手改游标或清空缓存。
+- CLI 同步执行至结束，并在退出时释放锁。若已有捐款扫描，命令返回非零状态；`--type=all` 仍会执行其他审计类型。
 
 ## 扫描命令
 
@@ -45,6 +52,18 @@ sudo -u <web-user> php artisan seat:audit:scan --type=contracts --since="YYYY-MM
 ```
 
 不要将 `--since` 误认为 Donation 或成员低价合同的历史回填工具。
+
+## 合同复查
+
+建议等合同同步队列消化后再扫描。网页及 CLI 提示的待补数量只含 `items`，不包括正常待成交合同。等待明细写完超过两分钟后重新发起对应的常规扫描。没有新的主游标数据时也会复查。`--since` 不登记或清除待查记录，临时回扫时若明细未就绪需在就绪后重跑。
+
+```sql
+SELECT scanner, reason, COUNT(*) AS pending
+FROM seat_audit_pending_contracts
+GROUP BY scanner, reason;
+```
+
+`status` 表示成员合同仍待完成或缺完成时间，`items` 表示等待物品明细。长期没有物品时先排查宿主同步；不要清空待查表或手工前移游标。本次改动不会自动重建旧版本已越过的历史审计，也不覆盖已写入快照。
 
 ## Unknown 名称解析
 

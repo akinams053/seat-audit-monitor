@@ -1,16 +1,19 @@
 <?php
 
-// src/Jobs/AuditDonationsJob.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Jobs/AuditDonationsJob.php
 // 扫描固定军团 98588384 成员与外部方之间的 ISK 捐赠，并以原子 cursor 保证增量处理
 
 namespace Seat\SeatAuditMonitor\Jobs;
 
 use Carbon\CarbonImmutable;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
@@ -33,16 +36,54 @@ class AuditDonationsJob implements ShouldQueue
      */
     private const AUDIT_CORPORATION_ID = AuditCorporation::TARGET_CORPORATION_ID;
 
+    // release() 也会增加 attempts，不能把正常分页当成一次失败。Laravel 在首次入队时
+    // 固化 retryUntil；Redis 释放原载荷时保留截止时间。真实异常仍然单独限次。
+    // 单批若仍触及宿主硬超时，应立即报告真实超时；管理员可从上次提交处恢复，
+    // 避免卡在 Redis reserved 队列中等待 retry_after。普通异常最多允许两次。
+    public bool $failOnTimeout = true;
+    public int $maxExceptions = 2;
+    public int $backoff = 10;
+
+    private const WINDOW_MINUTES = 60;
+
+    public function retryUntil(): \DateTimeInterface
+    {
+        return now()->addMinutes(self::WINDOW_MINUTES);
+    }
+
     /**
-     * scanToken 只关联浏览器的一次性 Cache 进度，不参与审计正确性、cursor 或来源幂等判断。
-     * 命令行同步入口不传 token，必须继续保持原有可用性。
+     * 网页提交与 CLI 共用的启动锁。网页用随机进度 UUID 标识锁的所有者，跨进程安全释放。
+     * 锁比队列截止时间多留五分钟；即使进程崩溃也会自动失效。数据幂等由数据库独立保证。
      */
+    public static function scanLock(?string $owner = null): Lock
+    {
+        return Cache::lock(
+            'seat-audit:donations:active:' . self::AUDIT_CORPORATION_ID,
+            (self::WINDOW_MINUTES + 5) * 60,
+            $owner,
+        );
+    }
+
     public function __construct(
         private readonly ?string $scanToken = null,
     ) {
     }
 
     public function handle(
+        DonationJournalScanner $donationJournalScanner,
+        CursorRepository $cursorRepository,
+        ScanProgressStore $scanProgressStore,
+        ViolationWriter $violationWriter,
+    ): void {
+        // CLI 由命令持锁，同步消费到末尾。Web 仅在成功、跳过或最终失败时释放启动锁，
+        // 普通分批让出 worker 或异常等待重试时均保留所有权。
+        $this->scan($donationJournalScanner, $cursorRepository, $scanProgressStore, $violationWriter);
+        if ($this->scanToken !== null && ! $this->job?->isReleased()) {
+            self::scanLock($this->scanToken)->release();
+        }
+    }
+
+    private function scan(
         DonationJournalScanner $donationJournalScanner,
         CursorRepository $cursorRepository,
         ScanProgressStore $scanProgressStore,
@@ -93,7 +134,10 @@ class AuditDonationsJob implements ShouldQueue
         $corporationWhitelistIds = $this->idSet(
             DB::table('seat_audit_corporation_whitelist')->pluck('corporation_id')->all()
         );
+        $async = $this->job !== null && ! ($this->job instanceof SyncJob);
+        // 只在首次入队或首次尝试未能提交时记录启动时间，正常续页不改写本轮起点。
         $started = false;
+        $firstAttempt = ! $async || $this->attempts() === 1;
 
         while (true) {
             /** @var array{batch: DonationJournalBatch, inserted: int}|null $batchResult */
@@ -105,6 +149,7 @@ class AuditDonationsJob implements ShouldQueue
                 $auditFrom,
                 $characterWhitelistIds,
                 $corporationWhitelistIds,
+                $firstAttempt,
                 &$started,
             ): ?array {
                 $cursor = $cursorRepository->lockOrCreateForUpdate(
@@ -112,7 +157,8 @@ class AuditDonationsJob implements ShouldQueue
                     self::AUDIT_CORPORATION_ID,
                 );
 
-                if (! $started) {
+                if (! $started && ($firstAttempt || $cursor->last_started_at === null
+                    || ($cursor->last_succeeded_at !== null && $cursor->last_started_at <= $cursor->last_succeeded_at))) {
                     $cursorRepository->markStarted($cursor);
                     $started = true;
                 }
@@ -161,6 +207,14 @@ class AuditDonationsJob implements ShouldQueue
                     'invalid'     => $batch->invalidReasons,
                 ]);
             }
+
+            // 只在事务已提交且进度已累计后让出 worker。下一次从数据库读取三段游标；
+            // 本批零命中、镜像合并后不足 500 组都不能当作结束，必须读到空批才算成功。
+            if ($async) {
+                $this->release(1);
+
+                return;
+            }
         }
 
         $scanProgressStore->markSucceeded($this->scanToken);
@@ -171,7 +225,18 @@ class AuditDonationsJob implements ShouldQueue
      */
     public function failed(\Throwable $exception): void
     {
-        app(ScanProgressStore::class)->markFailed($this->scanToken);
+        if ($this->scanToken === null) {
+            return;
+        }
+
+        try {
+            Log::error('[seat-audit:donations] 扫描最终失败，重启后将从已提交的位置继续。', [
+                'exception_class' => $exception::class,
+            ]);
+            app(ScanProgressStore::class)->markFailed($this->scanToken);
+        } finally {
+            self::scanLock($this->scanToken)->release();
+        }
     }
 
     /**

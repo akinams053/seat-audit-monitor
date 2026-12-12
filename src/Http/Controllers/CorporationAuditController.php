@@ -1,12 +1,13 @@
 <?php
 
-// src/Http/Controllers/CorporationAuditController.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Http/Controllers/CorporationAuditController.php
 // 固定军团 98588384 的 ISK 捐赠与成员低价合同浏览、异步扫描状态、未知实体解析和 CSV 导出入口。
 
 namespace Seat\SeatAuditMonitor\Http\Controllers;
 
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
@@ -81,8 +82,7 @@ class CorporationAuditController extends Controller
     /**
      * 将当前标签对应的军团审计任务投递到队列，并创建 30 分钟内有效的浏览器跟踪状态。
      *
-     * 此处刻意不实现服务端去重：每个合法点击仍可创建独立 Job；按钮禁用和完成提醒仅减少
-     * 普通使用者在等待期间的重复操作，数据正确性仍由 Job 的 cursor 事务和来源唯一键保证。
+     * 捐款在投递前抢占固定军团的启动锁，避免不同页面或管理员同时启动。成员合同独立处理。
      */
     public function scan(ScanProgressStore $scanProgressStore)
     {
@@ -106,16 +106,28 @@ class CorporationAuditController extends Controller
         }
 
         $scanToken = (string) Str::uuid();
-        $scanProgressStore->create($scanToken, $auditType);
+        $lock = null;
+        if ($auditType === AuditType::IskDonations->value) {
+            $lock = AuditDonationsJob::scanLock($scanToken);
+            if (! $lock->get()) {
+                return redirect()->route('seat-audit.corporation-audit.index', $redirectParameters)
+                    ->with('error', '已有捐款扫描在排队或执行中，请稍后刷新查看结果。');
+            }
+        }
 
         try {
-            match ($auditType) {
-                AuditType::IskDonations->value => dispatch(new AuditDonationsJob($scanToken)),
-                AuditType::MemberContracts->value => dispatch(new AuditMemberContractsJob($scanToken)),
-            };
+            $scanProgressStore->create($scanToken, $auditType);
+            // 显式投递，以便在当前 try 内接收队列连接错误，不让启动锁滞留。
+            Bus::dispatch(match ($auditType) {
+                AuditType::IskDonations->value => new AuditDonationsJob($scanToken),
+                AuditType::MemberContracts->value => new AuditMemberContractsJob($scanToken),
+            });
         } catch (\Throwable) {
-            // 队列投递本身失败时也将 Cache 标记为失败，页面不会无期限显示“等待队列”。
-            $scanProgressStore->markFailed($scanToken);
+            try {
+                $scanProgressStore->markFailed($scanToken);
+            } finally {
+                $lock?->release();
+            }
 
             return redirect()->route('seat-audit.corporation-audit.index', [
                 ...$redirectParameters,
@@ -202,6 +214,7 @@ class CorporationAuditController extends Controller
             'terminal'   => in_array($status, ['succeeded', 'skipped', 'failed'], true),
             'chunks'     => max(0, (int) ($progress['chunks'] ?? 0)),
             'inserted'   => max(0, (int) ($progress['inserted'] ?? 0)),
+            'waiting_items' => max(0, (int) ($progress['waiting_items'] ?? 0)),
             'reason'     => is_string($progress['reason'] ?? null) ? $progress['reason'] : null,
         ], 200, ['Cache-Control' => 'no-store, private']);
     }

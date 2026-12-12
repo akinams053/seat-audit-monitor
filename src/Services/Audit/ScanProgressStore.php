@@ -1,6 +1,6 @@
 <?php
 
-// src/Services/Audit/ScanProgressStore.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Services/Audit/ScanProgressStore.php
 // 用共享 Cache 在 Web 请求与 Horizon worker 之间传递一次性扫描进度；不保存来源数据、异常详情或授权秘密。
 
 namespace Seat\SeatAuditMonitor\Services\Audit;
@@ -70,9 +70,9 @@ final class ScanProgressStore
     /**
      * 标记扫描已完整处理到当前 cursor。零新增仍是成功，不能与跳过混淆。
      */
-    public function markSucceeded(?string $token): void
+    public function markSucceeded(?string $token, int $waitingItems = 0): void
     {
-        $this->markTerminal($token, 'succeeded');
+        $this->markTerminal($token, 'succeeded', null, $waitingItems);
     }
 
     /**
@@ -94,7 +94,7 @@ final class ScanProgressStore
     /**
      * 读取给 admin 状态端点使用的已脱敏进度。缓存失效时返回 null，由页面明确提示无法继续跟踪。
      *
-     * @return array{audit_type: string, status: string, chunks: int, inserted: int, reason: ?string}|null
+     * @return array{audit_type: string, status: string, chunks: int, inserted: int, reason: ?string, waiting_items?: int}|null
      */
     public function read(string $token): ?array
     {
@@ -103,22 +103,23 @@ final class ScanProgressStore
         return is_array($progress) ? $progress : null;
     }
 
-    private function markTerminal(?string $token, string $status, ?string $reason = null): void
+    private function markTerminal(?string $token, string $status, ?string $reason = null, int $waitingItems = 0): void
     {
-        $this->update($token, static function (array $progress) use ($status, $reason): array {
+        $this->update($token, static function (array $progress) use ($status, $reason, $waitingItems): array {
             if (in_array($progress['status'] ?? null, self::TERMINAL_STATUSES, true)) {
                 return $progress;
             }
 
             $progress['status'] = $status;
             $progress['reason'] = $reason;
+            $progress['waiting_items'] = $waitingItems;
 
             return $progress;
         });
     }
 
     /**
-     * @param callable(array{audit_type: string, status: string, chunks: int, inserted: int, reason: ?string}): array{audit_type: string, status: string, chunks: int, inserted: int, reason: ?string} $callback
+     * @param callable(array{audit_type: string, status: string, chunks: int, inserted: int, reason: ?string, waiting_items?: int}): array{audit_type: string, status: string, chunks: int, inserted: int, reason: ?string, waiting_items?: int} $callback
      */
     private function update(?string $token, callable $callback): void
     {

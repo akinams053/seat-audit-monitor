@@ -4,7 +4,7 @@
 
 ## 升级前准备
 
-1. 确认目标版本。生产默认目标是 `2.2.1`；开发分支不是生产升级路径。
+1. 确认目标版本。生产默认目标是 `2.2.2`；开发分支不是生产升级路径。
 2. 备份 SeAT 数据库，并记录当前 `composer.lock`、已安装插件版本和 migration 状态。
 3. 确认 Web、queue worker/Horizon 和共享 Cache 的当前健康状态。
 4. 在授权测试环境先执行 Composer 解析、`migrate:status` 与 `migrate --pretend`；不要把预检结果直接假定为生产结果。
@@ -15,11 +15,17 @@ sudo -u <web-user> php artisan migrate:status --path=vendor/akinams053/seat-audi
 sudo -u <web-user> php artisan migrate --pretend --path=vendor/akinams053/seat-audit-monitor/src/database/migrations
 ```
 
-## 升级到 2.2.1
+## 2.2.2：捐款续跑与合同复查
+
+1. 停止新的审计提交，等在途任务结束，按上方步骤备份和预检。先在授权测试环境确认新迁移 `2026_12_12_000001_create_seat_audit_pending_contracts_table`，以及捐款释放续跑、同秒分页、延迟物品、先关联后完成、重复扫描和零体积合同处理。
+2. 部署新版本后，恢复 Web 与 worker 前完成插件目录的迁移。新增一张空的待查表，无需修改 EveAPI 表、迁移钱包流水或重置任何水位。仅运行已核对的插件迁移。
+3. 如需退回 2.2.1，先停用新入口并处理在途任务，保存待查表、游标和审计快照，再切回旧代码。旧版不会消费待查线索，建议保留表，非空时迁移会拒绝回滚。
+
+## 升级到 2.2.2
 
 ```bash
 cd <seat-dir>
-sudo -u <web-user> composer require akinams053/seat-audit-monitor:2.2.1 --update-with-dependencies
+sudo -u <web-user> composer require akinams053/seat-audit-monitor:2.2.2 --update-with-dependencies
 sudo -u <web-user> php artisan migrate --path=vendor/akinams053/seat-audit-monitor/src/database/migrations
 sudo -u <web-user> php artisan config:clear
 sudo -u <web-user> php artisan route:clear

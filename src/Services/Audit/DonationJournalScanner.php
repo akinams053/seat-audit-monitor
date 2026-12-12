@@ -1,6 +1,6 @@
 <?php
 
-// src/Services/Audit/DonationJournalScanner.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Services/Audit/DonationJournalScanner.php
 // 为固定受审军团读取 player_donation journal、归并镜像并构造待写入的 ISK 捐赠违规候选
 
 namespace Seat\SeatAuditMonitor\Services\Audit;
@@ -8,6 +8,7 @@ namespace Seat\SeatAuditMonitor\Services\Audit;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
 use Seat\SeatAuditMonitor\Enums\AuditType;
@@ -51,12 +52,7 @@ final class DonationJournalScanner
             throw new InvalidArgumentException('Donation scanner 的 chunkSize 必须大于 0。');
         }
 
-        $canonicalGroupsQuery = $this->canonicalGroupsQuery($auditFrom);
-        if ($afterPosition !== null) {
-            $this->applyAfterPosition($canonicalGroupsQuery, $afterPosition);
-        }
-
-        $canonicalGroups = $canonicalGroupsQuery->limit($chunkSize)->get();
+        $canonicalGroups = $this->nextGroups($auditFrom, $afterPosition, $chunkSize);
         if ($canonicalGroups->isEmpty()) {
             return null;
         }
@@ -87,22 +83,63 @@ final class DonationJournalScanner
     }
 
     /**
-     * 返回 canonical donation 的稳定排序查询。
+     * 先按日期缩小候选 ID 集，再按 id 索引取齐两侧。旧查询对所有历史捐赠做 GROUP BY，
+     * 直到 HAVING 才应用游标。这里仍按完整分组的两个独立 MIN 和 id 排序，不能把过滤
+     * 直接下推到镜像行，否则日期异常的旧事件可能以单边新事件的身份越过游标。
      *
-     * 测试服务器已确认同一笔 player_donation 的正负镜像共享 journal id，因此只按 id 分组。
-     * (MIN(date), MIN(character_id), id) 仅用于稳定读取与 cursor 排序；normalizer 会复核
-     * 分组内 date/party/金额/所属角色是否一致，任何矛盾数据均不会写入违规。
+     * @return Collection<int, object>
      */
-    private function canonicalGroupsQuery(CarbonInterface $auditFrom): Builder
-    {
-        return DB::table('character_wallet_journals')
-            ->where('ref_type', 'player_donation')
-            ->selectRaw('id AS canonical_donation_id, MIN(date) AS occurred_at, MIN(character_id) AS cursor_character_id')
-            ->groupBy('id')
-            ->having('occurred_at', '>=', $auditFrom->toDateTimeString())
-            ->orderBy('occurred_at')
-            ->orderBy('cursor_character_id')
-            ->orderBy('canonical_donation_id');
+    private function nextGroups(
+        CarbonInterface $auditFrom,
+        ?DonationCursorPosition $afterPosition,
+        int $chunkSize,
+    ): Collection {
+        $from = max($auditFrom->toDateTimeString(), $afterPosition?->occurredAt ?? '');
+
+        while (true) {
+            // 游标同秒可能还有事件，因此候选集包含起始秒。向后探测时跳过起始秒，
+            // 即使该秒有超过一页的旧行也能找到后续时间。末秒同样完整纳入，避免拆散并列项。
+            $until = DB::table('character_wallet_journals')
+                ->where('ref_type', 'player_donation')
+                ->where('date', '>', $from)
+                ->orderBy('date')
+                ->offset($chunkSize - 1)
+                ->value('date');
+
+            $ids = DB::table('character_wallet_journals')
+                ->where('ref_type', 'player_donation')
+                ->where('date', '>=', $from)
+                ->distinct()
+                ->select('id');
+            // 没找到第 N 行时，剩余来源已在末页，无需人为设置最大时间。
+            if ($until !== null) {
+                $ids->where('date', '<=', $until);
+            }
+
+            $query = DB::table('character_wallet_journals as j')
+                ->joinSub($ids, 'candidates', 'candidates.id', '=', 'j.id')
+                ->where('j.ref_type', 'player_donation')
+                ->selectRaw('j.id AS canonical_donation_id, MIN(j.date) AS occurred_at, MIN(j.character_id) AS cursor_character_id')
+                ->groupBy('j.id')
+                ->having('occurred_at', '>=', $from);
+            if ($afterPosition !== null) {
+                $this->applyAfterPosition($query, $afterPosition);
+            }
+
+            $groups = $query->orderBy('occurred_at')
+                ->orderBy('cursor_character_id')
+                ->orderBy('canonical_donation_id')
+                ->limit($chunkSize)
+                ->get();
+
+            if ($groups->isNotEmpty() || $until === null) {
+                return $groups;
+            }
+
+            // 整个窗口只有旧事件的异常晚到镜像时继续找。仅移动查询下界，不写正式游标。
+            // 宿主 date 为秒级 DATETIME；下一窗口包含紧邻的下一秒。
+            $from = CarbonImmutable::parse($until)->addSecond()->toDateTimeString();
+        }
     }
 
     /**

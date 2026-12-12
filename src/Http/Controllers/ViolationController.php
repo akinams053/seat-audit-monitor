@@ -1,6 +1,6 @@
 <?php
 
-// src/Http/Controllers/ViolationController.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Http/Controllers/ViolationController.php
 // 违规记录查看控制器，包含手动触发审计扫描功能及 CSV 导出功能
 
 namespace Seat\SeatAuditMonitor\Http\Controllers;
@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\Gate;
 use Seat\SeatAuditMonitor\Enums\AuditType;
 use Seat\SeatAuditMonitor\Jobs\AuditContractsJob;
 use Seat\SeatAuditMonitor\Jobs\AuditWalletTransactionsJob;
+use Seat\SeatAuditMonitor\Services\Audit\ContractReview;
 use Seat\SeatAuditMonitor\Jobs\ResolveUnknownNamesJob;
 
 class ViolationController extends Controller
@@ -203,6 +204,13 @@ class ViolationController extends Controller
             'all'       => '全部类型',
         ][$type];
         $message = '审计扫描完成（' . $typeLabel . '），新发现 ' . $newCount . ' 条违规记录。';
+
+        if ($type === 'contracts' || $type === 'all') {
+            $waiting = ContractReview::waitingItems(AuditType::Contracts);
+            if ($waiting > 0) {
+                $message .= '另有 ' . $waiting . ' 份合同等待物品明细，下次扫描会复查。';
+            }
+        }
 
         return redirect()->route('seat-audit.violations.index')
             ->with('success', $message);

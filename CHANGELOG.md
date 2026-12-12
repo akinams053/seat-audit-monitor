@@ -6,6 +6,19 @@
 
 暂无未发布变更。
 
+## [2.2.2] - 2026-12-12
+
+### Fixed
+
+- 捐款审计按日期窗口定位待处理流水，再按完整镜像分组；避免每批重新聚合全部历史捐款。
+- 网页扫描每批提交后让出队列，复用同一次进度；受控中断后重新发起可从数据库断点继续。网页和命令行共用捐款启动锁。
+- 两类合同审计在明细缺失或仍在写入时登记待查，下次常规扫描复查。成员低价审计同时考虑完成时间和角色关联时间，跟踪扫描时尚未成交的合同。
+- 监控物品审计改用同秒按合同 ID 续页，按批提交结果和水位，仅对命中物品加载参与方。成员低价审计先过滤候选再加载完整物品快照。
+
+### 升级要求
+
+- 新增插件表 `seat_audit_pending_contracts`。恢复扫描前须完成插件迁移；不重置已有游标，不自动回填历史记录。
+
 ## [2.2.1] - 2026-07-25
 
 ### Fixed
@@ -45,7 +58,8 @@
 - 扩展审计权限，使查看和管理职责分离；
 - 为军团审计引入独立 cursor、幂等来源事件键与受审军团配置。
 
-[Unreleased]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.1...HEAD
+[Unreleased]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.2...HEAD
+[2.2.2]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.1...2.2.2
 [2.2.1]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.0...2.2.1
 [2.2.0]: https://github.com/akinams053/seat-audit-monitor/compare/2.1.1...2.2.0
 [2.1.1]: https://github.com/akinams053/seat-audit-monitor/compare/2.1...2.1.1

@@ -396,6 +396,9 @@ $(function () {
 
     function terminalNotice(data) {
         if (data.status === 'succeeded') {
+            if (data.waiting_items > 0) {
+                return {level: 'warning', message: '本轮新增 ' + data.inserted + ' 条记录。另有 ' + data.waiting_items + ' 份合同等待物品明细，下次扫描会复查。'};
+            }
             return {level: 'success', message: data.inserted > 0 ? '扫描完成：已处理 ' + data.chunks + ' 批，新增 ' + data.inserted + ' 条审计记录。' : '扫描完成：已处理 ' + data.chunks + ' 批，未发现新的审计记录。'};
         }
         if (data.status === 'skipped') return {level: 'warning', message: '本次扫描未执行：' + skippedReason(data.reason)};

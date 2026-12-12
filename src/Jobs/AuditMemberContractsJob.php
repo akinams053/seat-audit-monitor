@@ -1,6 +1,6 @@
 <?php
 
-// src/Jobs/AuditMemberContractsJob.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Jobs/AuditMemberContractsJob.php
 // 扫描固定军团 98588384 成员与外部方之间的低价已完成合同；不改变旧监控物品合同审计
 
 namespace Seat\SeatAuditMonitor\Jobs;
@@ -20,6 +20,7 @@ use Seat\SeatAuditMonitor\Enums\AuditType;
 use Seat\SeatAuditMonitor\Models\AuditCorporation;
 use Seat\SeatAuditMonitor\Models\AuditCursor;
 use Seat\SeatAuditMonitor\Repositories\CursorRepository;
+use Seat\SeatAuditMonitor\Services\Audit\ContractReview;
 use Seat\SeatAuditMonitor\Services\Audit\EntitySnapshot;
 use Seat\SeatAuditMonitor\Services\Audit\EntitySnapshotResolver;
 use Seat\SeatAuditMonitor\Services\Audit\ScanProgressStore;
@@ -117,8 +118,16 @@ class AuditMemberContractsJob implements ShouldQueue
             ];
         });
 
+        // 旧线索先独立复查一次。新增线索留待下轮；永久缺明细也不会让本轮循环卡住。
+        $reviewId = 0;
+        $reviewing = true;
         while (true) {
-            /** @var array{position: array{discovered_at: string, contract_id: int}, inserted: int}|null $batchResult */
+            $reviewIds = $reviewing
+                ? ContractReview::nextIds(AuditType::MemberContracts, $reviewId, self::CHUNK_SIZE)
+                : [];
+            if ($reviewIds === []) {
+                $reviewing = false;
+            }
             $batchResult = DB::transaction(function () use (
                 $cursorRepository,
                 $entitySnapshotResolver,
@@ -129,21 +138,24 @@ class AuditMemberContractsJob implements ShouldQueue
                 $characterWhitelistIds,
                 $corporationWhitelistIds,
                 $readAfterPosition,
+                $reviewIds,
             ): ?array {
                 $cursor = $cursorRepository->lockOrCreateForUpdate(
                     AuditType::MemberContracts->value,
                     self::AUDIT_CORPORATION_ID,
                 );
-                $contracts = $this->readContractChunk($auditFrom, $readAfterPosition);
+                $contracts = $this->readContractChunk($auditFrom, $readAfterPosition, $reviewIds);
 
-                if ($contracts === []) {
+                if ($reviewIds === [] && $contracts === []) {
                     $cursorRepository->markSucceeded($cursor);
 
                     return null;
                 }
 
-                $violations = $this->buildViolations(
-                    contracts: $contracts,
+                // 不将还在同步的正体积合同写成不可修正的空物品快照。
+                $ready = ContractReview::ready(AuditType::MemberContracts, $contracts, $reviewIds);
+                $violations = $ready === [] ? [] : $this->buildViolations(
+                    contracts: $ready,
                     memberIds: $memberIds,
                     auditFrom: $auditFrom,
                     characterWhitelistIds: $characterWhitelistIds,
@@ -153,6 +165,10 @@ class AuditMemberContractsJob implements ShouldQueue
                 );
 
                 $writeResult = $violationWriter->insertOrIgnore($violations);
+                if ($reviewIds !== []) {
+                    return ['inserted' => $writeResult->inserted];
+                }
+
                 $lastContract = $contracts[array_key_last($contracts)];
                 $position = [
                     'discovered_at' => CarbonImmutable::parse($lastContract->discovered_at)->toDateTimeString(),
@@ -173,13 +189,21 @@ class AuditMemberContractsJob implements ShouldQueue
             });
 
             if ($batchResult === null) {
-                $scanProgressStore->markSucceeded($this->scanToken);
+                $scanProgressStore->markSucceeded(
+                    $this->scanToken,
+                    ContractReview::waitingItems(AuditType::MemberContracts),
+                );
 
                 return;
             }
 
             // 事务成功提交后才更新体验层进度；缓存失败不改变 cursor 或违规记录的正确性。
             $scanProgressStore->recordBatch($this->scanToken, $batchResult['inserted']);
+
+            if ($reviewing) {
+                $reviewId = (int) end($reviewIds);
+                continue;
+            }
 
             // 无论本批合同是否命中低价规则，都继续使用其末尾来源位置读取下一批；否则 overlap
             // 内的大量无关合同可能使扫描永久停在同一段来源数据。
@@ -196,57 +220,62 @@ class AuditMemberContractsJob implements ShouldQueue
     }
 
     /**
-     * 读取一批按 (discovered_at, contract_id) 稳定排序的已完成物品交换/拍卖合同。
-     *
-     * contract_details 没有同步时间字段，不能将 date_completed 当作发现 cursor：延迟同步的旧
-     * 完成合同可能被永久跳过。因此仅从 character_contracts 聚合每份合同最新的映射更新时间
-     * 为 discovered_at，用它发现来源和推进 cursor；合同状态、金额、双方和业务时间仍只从
-     * contract_details 读取，最终仍在 buildViolations() 中按 date_completed 判断 audit_from。
+     * 角色映射由 firstOrCreate 写入，合同完成时未必更新。正常扫描取“最近映射、完成时间”
+     * 中较晚者作为发现位置，兼顾晚同步的旧合同和先关联后完成的合同。已知未完成合同还会
+     * 独立按 ID 复查，因此即使完成时间落在游标之前也能重新判定。仍只接受有角色映射的来源。
      *
      * @param array{discovered_at: string, contract_id: int}|null $afterPosition
+     * @param array<int, int> $reviewIds
      * @return array<int, object>
      */
-    private function readContractChunk(CarbonInterface $auditFrom, ?array $afterPosition): array
+    private function readContractChunk(CarbonInterface $auditFrom, ?array $afterPosition, array $reviewIds): array
     {
-        // 同一合同可能关联多个 SeAT 角色；先聚合为一个最新发现位置，避免 cursor 分页时重复来源。
-        $discoveryQuery = DB::table('character_contracts as cc')
-            ->select('cc.contract_id', DB::raw('MAX(cc.updated_at) AS discovered_at'))
-            ->whereNotNull('cc.updated_at')
-            ->where('cc.updated_at', '>=', $auditFrom->toDateTimeString())
-            ->groupBy('cc.contract_id');
-
-        $query = DB::table('contract_details as cd')
-            ->joinSub($discoveryQuery, 'discovery', function ($join) {
-                $join->on('discovery.contract_id', '=', 'cd.contract_id');
-            })
-            // discovered_at 仅用于当前扫描排序和 cursor，不是合同业务快照的一部分。
-            // MariaDB/PDO 会把原始 cd.price 作为 PHP float 返回；额外 CAST 为 decimal 字符串，
-            // 供低价门槛与违规金额使用，避免二进制浮点参与 ISK 金额判定，同时保留原始快照字段。
-            ->select(
-                'cd.*',
-                'discovery.discovered_at',
-                DB::raw('CAST(cd.price AS DECIMAL(20, 2)) AS price_decimal'),
-            )
-            ->where('cd.status', 'finished')
-            ->whereIn('cd.type', ['item_exchange', 'auction'])
-            ->whereNotNull('cd.date_completed');
-
-        if ($afterPosition !== null) {
-            $query->where(function ($positionQuery) use ($afterPosition) {
-                $positionQuery->where('discovery.discovered_at', '>', $afterPosition['discovered_at'])
-                    ->orWhere(function ($sameTimeQuery) use ($afterPosition) {
-                        $sameTimeQuery->where('discovery.discovered_at', '=', $afterPosition['discovered_at'])
-                            ->where('cd.contract_id', '>', $afterPosition['contract_id']);
-                    });
+        $links = DB::table('character_contracts')
+            ->selectRaw('contract_id, MAX(updated_at) AS mapped_at')
+            ->where('updated_at', '>=', $auditFrom->toDateTimeString())
+            ->groupBy('contract_id');
+        if ($reviewIds !== []) {
+            $links->whereIn('contract_id', $reviewIds);
+        } elseif ($afterPosition !== null) {
+            // 在聚合前收窄到最近映射，另保留近期完成的旧映射。下界含同秒，最终由复合键消歧。
+            // 如果某合同只有部分映射进入窗口，保留的记录仍包含该合同的 MAX(updated_at)。
+            $floor = $afterPosition['discovered_at'];
+            $links->where(function ($q) use ($floor): void {
+                $q->where('updated_at', '>=', $floor)
+                    ->orWhereIn('contract_id', DB::table('contract_details')
+                        ->select('contract_id')
+                        ->where('status', 'finished')
+                        ->whereIn('type', ['item_exchange', 'auction'])
+                        ->where('date_completed', '>=', $floor));
             });
         }
 
-        return $query
-            ->orderBy('discovery.discovered_at')
-            ->orderBy('cd.contract_id')
-            ->limit(self::CHUNK_SIZE)
-            ->get()
-            ->all();
+        // 完成时间仍是业务字段；仅已完成合同参与时间比较，异常未来值不能推动全局游标。
+        $discovery = "CASE WHEN cd.status = 'finished' AND cd.date_completed IS NOT NULL"
+            . ' AND cd.date_completed <= UTC_TIMESTAMP() THEN GREATEST(links.mapped_at, cd.date_completed)'
+            . ' ELSE links.mapped_at END';
+        $query = DB::table('contract_details as cd')
+            ->joinSub($links, 'links', 'links.contract_id', '=', 'cd.contract_id')
+            ->select('cd.*')
+            ->selectRaw($discovery . ' AS discovered_at, CAST(cd.price AS DECIMAL(20, 2)) AS price_decimal')
+            ->whereIn('cd.type', ['item_exchange', 'auction']);
+
+        if ($reviewIds === []) {
+            // 非终态仅登记线索，不写违规。复查路径还需读取取消、删除等状态以解除线索。
+            $query->whereIn('cd.status', ['outstanding', 'in_progress', 'finished_issuer', 'finished_contractor', 'finished']);
+        }
+
+        // 在外层使用已投影的发现时间做键集分页。MariaDB 严格模式会拒绝 HAVING 中
+        // 同时比较投影别名和未参与分组的合同 ID；外层 WHERE 也无需重复计算表达式。
+        $page = DB::query()->fromSub($query, 'source');
+        if ($reviewIds === [] && $afterPosition !== null) {
+            $page->whereRaw('(discovered_at > ? OR (discovered_at = ? AND contract_id > ?))', [
+                $afterPosition['discovered_at'], $afterPosition['discovered_at'], $afterPosition['contract_id'],
+            ]);
+        }
+
+        return $page->orderBy('discovered_at')->orderBy('contract_id')
+            ->limit(self::CHUNK_SIZE)->get()->all();
     }
 
     /**
@@ -267,14 +296,6 @@ class AuditMemberContractsJob implements ShouldQueue
         EntitySnapshotResolver $entitySnapshotResolver,
         SourceEventKeyFactory $sourceEventKeyFactory,
     ): array {
-        $contractIds = array_map(static fn (object $contract): int => (int) $contract->contract_id, $contracts);
-        $itemsByContract = [];
-
-        // 新成员合同规则不以监控物品为条件，必须保存本批合同的完整 contract_items 快照。
-        foreach (DB::table('contract_items')->whereIn('contract_id', $contractIds)->get() as $item) {
-            $itemsByContract[(int) $item->contract_id][] = (array) $item;
-        }
-
         $candidateAssessments = [];
         foreach ($contracts as $contract) {
             $issuerId = $this->positiveInteger($contract->issuer_id ?? null);
@@ -321,6 +342,16 @@ class AuditMemberContractsJob implements ShouldQueue
                 $entityIds[] = (int) $contract->assignee_id;
             }
         }
+        if ($candidateAssessments === []) {
+            return [];
+        }
+
+        // 只给通过价格、完成时间和成员 XOR 的候选批量读取完整物品快照。
+        $contractIds = array_map(static fn (array $row): int => (int) $row['contract']->contract_id, $candidateAssessments);
+        $itemsByContract = [];
+        foreach (DB::table('contract_items')->whereIn('contract_id', $contractIds)->orderBy('record_id')->get() as $item) {
+            $itemsByContract[(int) $item->contract_id][] = (array) $item;
+        }
         $snapshots = $entitySnapshotResolver->resolve($entityIds);
 
         $violations = [];
@@ -353,7 +384,7 @@ class AuditMemberContractsJob implements ShouldQueue
             }
 
             $contractItems = $itemsByContract[(int) $contract->contract_id] ?? [];
-            // discovered_at 是 character_contracts 的聚合发现时间，只能参与本轮 cursor，不能混入
+            // discovered_at 是本轮复合发现位置，只能参与游标推进，不能混入
             // 对外可追溯的合同业务快照；合同内容仍严格来自 contract_details。
             $contractDetails = (array) $contract;
             // price_decimal 是扫描时的精确金额投影，不是 SeAT contract_details 原始业务字段。

@@ -1,6 +1,6 @@
 <?php
 
-// src/Jobs/AuditContractsJob.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Jobs/AuditContractsJob.php
 // 核心增量审计 Job，扫描已完成合同记录，检测包含监控物品的违规合同
 
 namespace Seat\SeatAuditMonitor\Jobs;
@@ -11,9 +11,11 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Seat\SeatAuditMonitor\Enums\AuditType;
 use Seat\SeatAuditMonitor\Models\AuditStatus;
+use Seat\SeatAuditMonitor\Services\Audit\ContractReview;
 use Seat\SeatAuditMonitor\Services\Audit\SourceEventKeyFactory;
 use Seat\SeatAuditMonitor\Services\Audit\ViolationWriter;
 
@@ -82,212 +84,254 @@ class AuditContractsJob implements ShouldQueue
             return;
         }
 
-        // 步骤4：预加载角色名称快照。
-        // details.parties 需要记录三方角色名，缺失时使用 Unknown (ID: X) 兜底。
-        $characterNames = DB::table('character_infos')
-            ->pluck('name', 'character_id')
-            ->toArray();
+        // 先复查独立待查表，再走完成时间增量。复查不改变主水位，也不阻塞后续合同。
+        $normal = $this->sinceOverride === null;
+        $reviewing = $normal;
+        $reviewId = 0;
+        $after = $lastCompletedAt->toDateTimeString();
+        $afterId = 0;
+        while (true) {
+            $reviewIds = $reviewing ? ContractReview::nextIds(AuditType::Contracts, $reviewId, self::CHUNK_SIZE) : [];
+            if ($reviewing && $reviewIds === []) {
+                $reviewing = false;
+                continue;
+            }
 
-        // 记录本次扫描处理到的最大完成时间，扫描结束后统一回写水位线。
-        $maxCompletedAt = $lastCompletedAt;
-
-        // 步骤5：按 date_completed 增量扫描已完成的物品交换和拍卖合同。
-        // 查询条件只包含 status=finished，避免 outstanding 后续取消导致的复杂回退问题。
-        DB::table('contract_details')
-            ->where('status', 'finished')
-            ->whereIn('type', ['item_exchange', 'auction'])
-            ->where('date_completed', '>', $lastCompletedAt->toDateTimeString())
-            ->whereNotNull('date_completed')
-            ->orderBy('date_completed', 'asc')
-            ->orderBy('contract_id', 'asc')
-            ->chunk(self::CHUNK_SIZE, function ($contracts) use (
-                $whitelistIds,
-                $corporationWhitelistIds,
-                $monitoredTypeIds,
-                $characterNames,
-                $sourceEventKeyFactory,
-                $violationWriter,
-                &$maxCompletedAt
-            ) {
-                // 步骤6a：收集当前 chunk 的合同 ID，用于一次性查询物品明细。
-                $contractIds = $contracts->pluck('contract_id')->toArray();
-
-                if (empty($contractIds)) {
-                    return;
+            $last = DB::transaction(function () use (
+                $normal, $reviewIds, $after, $afterId, $whitelistIds, $corporationWhitelistIds,
+                $monitoredTypeIds, $sourceEventKeyFactory, $violationWriter,
+            ): ?object {
+                $query = DB::table('contract_details')
+                    ->select('*')
+                    ->selectRaw('CAST(price AS DECIMAL(20, 2)) AS price_decimal, CAST(reward AS DECIMAL(20, 2)) AS reward_decimal')
+                    ->where('status', 'finished')
+                    ->whereIn('type', ['item_exchange', 'auction'])
+                    ->whereNotNull('date_completed');
+                if ($reviewIds !== []) {
+                    $query->whereIn('contract_id', $reviewIds);
+                } else {
+                    // 同秒合同用 ID 续页。新一轮重看水位所在秒，显式 --since 仍严格晚于给定时间。
+                    $query->where(function ($q) use ($after, $afterId, $normal): void {
+                        $q->where('date_completed', '>', $after);
+                        if ($normal || $afterId > 0) {
+                            $q->orWhere(function ($tie) use ($after, $afterId): void {
+                                $tie->where('date_completed', $after)->where('contract_id', '>', $afterId);
+                            });
+                        }
+                    });
+                }
+                $contracts = $query->orderBy('date_completed')->orderBy('contract_id')->limit(self::CHUNK_SIZE)->get();
+                $ready = ContractReview::ready($normal ? AuditType::Contracts : null, $contracts->all(), $reviewIds);
+                if ($ready !== []) {
+                    $this->auditReady(
+                        collect($ready),
+                        $whitelistIds,
+                        $corporationWhitelistIds,
+                        $monitoredTypeIds,
+                        $sourceEventKeyFactory,
+                        $violationWriter,
+                    );
                 }
 
-                // 步骤6a-2：本批 acceptor 当前所属军团 ID 映射（character_id => corporation_id）
-                // 仅拉取本批合同的 acceptor，避免一次性把全表 affiliations 搬进 PHP。
-                // issuer corp 直接从合同表的 issuer_corporation_id 字段拿，无需 affiliations 查询。
-                $acceptorIds = $contracts->pluck('acceptor_id')->filter()->unique()->values()->toArray();
-                $acceptorCorpMap = empty($acceptorIds)
-                    ? []
-                    : DB::table('character_affiliations')
-                        ->whereIn('character_id', $acceptorIds)
-                        ->pluck('corporation_id', 'character_id')
-                        ->toArray();
-
-                // 步骤6b：只拉取本批合同中命中监控 type_id 的物品行。
-                // 这里在 SQL 层完成 contract_id 和 type_id 双重过滤，避免把无关明细搬进 PHP。
-                $items = DB::table('contract_items')
-                    ->whereIn('contract_id', $contractIds)
-                    ->whereIn('type_id', array_keys($monitoredTypeIds))
-                    ->get();
-
-                // 将物品行按 contract_id 分组，并在同一合同内按 type_id 聚合数量。
-                // 产品口径：一个 (contract_id, type_id) 一条违规。但 EVE 合同中同一 type_id 可能
-                // 出现多个 record（典型场景：is_singleton 装配舰船每艘单独成行），需把 quantity
-                // 加总后落到 details.item.quantity，避免审计追溯时丢失全量信息。
-                // 同时记录 record_ids 列表，便于回查原始明细。
-                $itemsByContract = [];
-
-                foreach ($items as $item) {
-                    $bucket = $itemsByContract[$item->contract_id][$item->type_id] ?? null;
-
-                    if ($bucket === null) {
-                        // 首次出现：拷贝物品行作为快照，把 quantity 转 int 便于后续累加。
-                        $itemsByContract[$item->contract_id][$item->type_id] = (object) [
-                            'record_id'   => $item->record_id,
-                            'type_id'     => $item->type_id,
-                            'quantity'    => (int) $item->quantity,
-                            'is_included' => $item->is_included,
-                            'record_ids'  => [$item->record_id],
-                        ];
-                        continue;
-                    }
-
-                    // 后续同 type_id 的 record：累加数量并追加 record_id。
-                    $bucket->quantity += (int) $item->quantity;
-                    $bucket->record_ids[] = $item->record_id;
+                // 待查线索、违规和进度同事务提交。并发扫描只能将水位向前推进。
+                $last = $contracts->last();
+                if ($normal && $reviewIds === [] && $last !== null) {
+                    AuditStatus::query()->where('audit_type', AuditType::Contracts->value)
+                        ->where(function ($q) use ($last): void {
+                            $q->whereNull('last_completed_at')->orWhere('last_completed_at', '<', $last->date_completed);
+                        })->update(['last_completed_at' => $last->date_completed]);
                 }
 
-                // 本批次待插入的违规记录集合；一个 (contract_id, type_id) 对应一条违规。
-                $violations = [];
-
-                foreach ($contracts as $contract) {
-                    // date_completed 从 DB::table() 读取时通常是字符串，统一 parse 成 Carbon 再比较和回写。
-                    $completedAt = Carbon::parse($contract->date_completed);
-
-                    if ($completedAt->gt($maxCompletedAt)) {
-                        $maxCompletedAt = $completedAt;
-                    }
-
-                    // 过滤步骤①：白名单综合判定。两套白名单语义不同：
-                    //  - 角色白名单：任一方在角色白名单（issuer OR acceptor） → 跳过（单方拦截）
-                    //  - 军团白名单：发起方军团 AND 接收方军团 都在军团白名单 → 跳过（双方都内部互转才豁免）
-                    // 综合：任一条件成立即跳过。assignee 不参与新语义（acceptor 已覆盖私下合同；公开/corp 合同 assignee 不是 character）。
-                    $acceptorCorp = $contract->acceptor_id
-                        ? ($acceptorCorpMap[$contract->acceptor_id] ?? null)
-                        : null;
-
-                    $issuerCharWhitelisted = isset($whitelistIds[$contract->issuer_id]);
-                    $acceptorCharWhitelisted = isset($whitelistIds[$contract->acceptor_id]);
-                    $issuerCorpWhitelisted = isset($corporationWhitelistIds[$contract->issuer_corporation_id]);
-                    $acceptorCorpWhitelisted = $acceptorCorp !== null
-                        && isset($corporationWhitelistIds[$acceptorCorp]);
-
-                    $exempt = $issuerCharWhitelisted
-                        || $acceptorCharWhitelisted
-                        || ($issuerCorpWhitelisted && $acceptorCorpWhitelisted);
-
-                    if ($exempt) {
-                        continue;
-                    }
-
-                    // 过滤步骤②：若该合同没有任何命中监控 type_id 的物品，则不是违规合同。
-                    $matchedItems = $itemsByContract[$contract->contract_id] ?? [];
-
-                    if (empty($matchedItems)) {
-                        continue;
-                    }
-
-                    // 合同金额按产品决策取 price / reward 二者较大值，使用 decimal 字符串比较，避免转 float。
-                    $amount = $this->maxDecimalString($contract->price, $contract->reward);
-
-                    // parties 快照保存三方名称，避免后续 character_infos 变化影响历史审计记录。
-                    // 三方 ID 在边角情况下可能为空（公开合同的 assignee 等），空 ID 不构造「Unknown (ID: )」字符串，
-                    // 保留 null 以便上层渲染统一兜底为 '-'。
-                    $issuerName = $contract->issuer_id
-                        ? ($characterNames[$contract->issuer_id] ?? 'Unknown (ID: ' . $contract->issuer_id . ')')
-                        : null;
-                    $assigneeName = $contract->assignee_id
-                        ? ($characterNames[$contract->assignee_id] ?? 'Unknown (ID: ' . $contract->assignee_id . ')')
-                        : null;
-                    $acceptorName = $contract->acceptor_id
-                        ? ($characterNames[$contract->acceptor_id] ?? 'Unknown (ID: ' . $contract->acceptor_id . ')')
-                        : null;
-
-                    foreach ($matchedItems as $item) {
-                        // 违规粒度为一个 (contract_id, type_id) 一条记录。
-                        // 若同一合同包含多种监控物品，将分别落库，便于后续按物品筛选和统计。
-                        $violations[] = [
-                            'source_event_key' => $sourceEventKeyFactory->monitoredContract(
-                                $contract->contract_id,
-                                $item->type_id
-                            ),
-                            'source_reference' => 'contract:' . $contract->contract_id,
-                            'character_id'     => $contract->issuer_id,
-                            'character_name'   => $issuerName,
-                            // 接收方快照：合同 finished 时 acceptor 必为 character ID，对应 character_infos.name 取出的名字。
-                            // 与 character_id 一起用于查询层白名单软过滤（任一在白名单中则 UI 实时排除）。
-                            'counterparty_id'   => $contract->acceptor_id,
-                            'counterparty_name' => $acceptorName,
-                            'type_id'           => $item->type_id,
-                            'item_name'         => $monitoredTypeIds[$item->type_id],
-                            'amount'            => $amount,
-                            'violation_time'    => $completedAt->toDateTimeString(),
-                            'details'           => [
-                                'contract' => [
-                                    'contract_id'    => $contract->contract_id,
-                                    'type'           => $contract->type,
-                                    'status'         => $contract->status,
-                                    'issuer_id'      => $contract->issuer_id,
-                                    'assignee_id'    => $contract->assignee_id,
-                                    'acceptor_id'    => $contract->acceptor_id,
-                                    'price'          => $contract->price,
-                                    'reward'         => $contract->reward,
-                                    'date_issued'    => $contract->date_issued,
-                                    'date_completed' => $contract->date_completed,
-                                    'title'          => $contract->title,
-                                ],
-                                'item' => [
-                                    // 同 type_id 多 record 已聚合：quantity 是合计，record_ids 列出所有原始明细。
-                                    'record_id'   => $item->record_id,
-                                    'record_ids'  => $item->record_ids,
-                                    'type_id'     => $item->type_id,
-                                    'quantity'    => $item->quantity,
-                                    'is_included' => $item->is_included,
-                                ],
-                                'parties' => [
-                                    'issuer_name'   => $issuerName,
-                                    'assignee_name' => $assigneeName,
-                                    'acceptor_name' => $acceptorName,
-                                ],
-                            ],
-                            'audit_type'      => AuditType::Contracts->value,
-                            'contract_id'     => $contract->contract_id,
-                            // availability 快照：public / personal / corporation / alliance。
-                            // 用于 UI 来源列细分；details JSON 不再单独冗余存储。
-                            'contract_availability'      => $contract->availability,
-                            // 保存扫描时双方军团快照，供后续新页面或审计详情追溯当时判定依据。
-                            'character_corporation_id'   => $contract->issuer_corporation_id,
-                            'counterparty_corporation_id' => $acceptorCorp,
-                            'created_at'                 => now()->toDateTimeString(),
-                        ];
-                    }
-                }
-
-                // 本批次有违规记录才批量幂等写入，减少数据库往返次数并自动忽略重复 source_event_key。
-                if (!empty($violations)) {
-                    $violationWriter->insertOrIgnore($violations);
-                }
+                return $last;
             });
 
-        // 步骤7：扫描完成后推进 date_completed 水位线。
-        // 仅在常规增量模式下推进（sinceOverride=null）；--since 临时回扫保留原水位线，
-        // 避免一次性回扫的进度污染正常增量轨迹。
-        if ($this->sinceOverride === null && $maxCompletedAt->gt($lastCompletedAt)) {
-            AuditStatus::setLastCompletedAt(AuditType::Contracts->value, $maxCompletedAt);
+            if ($reviewing) {
+                $reviewId = (int) end($reviewIds);
+                continue;
+            }
+            if ($last === null) {
+                break;
+            }
+            $after = $last->date_completed;
+            $afterId = (int) $last->contract_id;
+        }
+    }
+
+    private function auditReady(
+        Collection $contracts,
+        array $whitelistIds,
+        array $corporationWhitelistIds,
+        array $monitoredTypeIds,
+        SourceEventKeyFactory $sourceEventKeyFactory,
+        ViolationWriter $violationWriter,
+    ): void {
+        $contractIds = $contracts->pluck('contract_id')->all();
+        // 步骤6b：只拉取本批合同中命中监控 type_id 的物品行。
+        // 这里在 SQL 层完成 contract_id 和 type_id 双重过滤，避免把无关明细搬进 PHP。
+        $items = DB::table('contract_items')
+            ->whereIn('contract_id', $contractIds)
+            ->whereIn('type_id', array_keys($monitoredTypeIds))
+            ->get();
+
+        // 将物品行按 contract_id 分组，并在同一合同内按 type_id 聚合数量。
+        // 产品口径：一个 (contract_id, type_id) 一条违规。但 EVE 合同中同一 type_id 可能
+        // 出现多个 record（典型场景：is_singleton 装配舰船每艘单独成行），需把 quantity
+        // 加总后落到 details.item.quantity，避免审计追溯时丢失全量信息。
+        // 同时记录 record_ids 列表，便于回查原始明细。
+        $itemsByContract = [];
+
+        foreach ($items as $item) {
+            $bucket = $itemsByContract[$item->contract_id][$item->type_id] ?? null;
+
+            if ($bucket === null) {
+                // 首次出现：拷贝物品行作为快照，把 quantity 转 int 便于后续累加。
+                $itemsByContract[$item->contract_id][$item->type_id] = (object) [
+                    'record_id'   => $item->record_id,
+                    'type_id'     => $item->type_id,
+                    'quantity'    => (int) $item->quantity,
+                    'is_included' => $item->is_included,
+                    'record_ids'  => [$item->record_id],
+                ];
+                continue;
+            }
+
+            // 后续同 type_id 的 record：累加数量并追加 record_id。
+            $bucket->quantity += (int) $item->quantity;
+            $bucket->record_ids[] = $item->record_id;
+        }
+
+        // 大部分合同不命中监控物品。仅为实际命中的合同查询角色和接收方军团。
+        if ($itemsByContract === []) {
+            return;
+        }
+        $contracts = $contracts->filter(static fn (object $row): bool => isset($itemsByContract[$row->contract_id]));
+        // 只取本批三方名称，避免每次扫描加载整个角色库。
+        $partyIds = $contracts->pluck('issuer_id')->merge($contracts->pluck('acceptor_id'))
+            ->merge($contracts->pluck('assignee_id'))->filter()->unique()->values()->all();
+        $characterNames = DB::table('character_infos')->whereIn('character_id', $partyIds)
+            ->pluck('name', 'character_id')->all();
+
+        // 步骤6a-2：本批 acceptor 当前所属军团 ID 映射（character_id => corporation_id）
+        // 仅拉取本批合同的 acceptor，避免一次性把全表 affiliations 搬进 PHP。
+        // issuer corp 直接从合同表的 issuer_corporation_id 字段拿，无需 affiliations 查询。
+        $acceptorIds = $contracts->pluck('acceptor_id')->filter()->unique()->values()->toArray();
+        $acceptorCorpMap = empty($acceptorIds)
+            ? []
+            : DB::table('character_affiliations')
+                ->whereIn('character_id', $acceptorIds)
+                ->pluck('corporation_id', 'character_id')
+                ->toArray();
+
+        // 本批次待插入的违规记录集合；一个 (contract_id, type_id) 对应一条违规。
+        $violations = [];
+
+        foreach ($contracts as $contract) {
+            // 合同业务时间用于快照，不使用物品同步时间替代。
+            $completedAt = Carbon::parse($contract->date_completed);
+
+            // 过滤步骤①：白名单综合判定。两套白名单语义不同：
+            //  - 角色白名单：任一方在角色白名单（issuer OR acceptor） → 跳过（单方拦截）
+            //  - 军团白名单：发起方军团 AND 接收方军团 都在军团白名单 → 跳过（双方都内部互转才豁免）
+            // 综合：任一条件成立即跳过。assignee 不参与新语义（acceptor 已覆盖私下合同；公开/corp 合同 assignee 不是 character）。
+            $acceptorCorp = $contract->acceptor_id
+                ? ($acceptorCorpMap[$contract->acceptor_id] ?? null)
+                : null;
+
+            $issuerCharWhitelisted = isset($whitelistIds[$contract->issuer_id]);
+            $acceptorCharWhitelisted = isset($whitelistIds[$contract->acceptor_id]);
+            $issuerCorpWhitelisted = isset($corporationWhitelistIds[$contract->issuer_corporation_id]);
+            $acceptorCorpWhitelisted = $acceptorCorp !== null
+                && isset($corporationWhitelistIds[$acceptorCorp]);
+
+            $exempt = $issuerCharWhitelisted
+                || $acceptorCharWhitelisted
+                || ($issuerCorpWhitelisted && $acceptorCorpWhitelisted);
+
+            if ($exempt) {
+                continue;
+            }
+
+            $matchedItems = $itemsByContract[$contract->contract_id];
+
+            // 合同金额按产品决策取 price / reward 二者较大值，使用 decimal 字符串比较，避免转 float。
+            $amount = $this->maxDecimalString($contract->price_decimal, $contract->reward_decimal);
+
+            // parties 快照保存三方名称，避免后续 character_infos 变化影响历史审计记录。
+            // 三方 ID 在边角情况下可能为空（公开合同的 assignee 等），空 ID 不构造「Unknown (ID: )」字符串，
+            // 保留 null 以便上层渲染统一兜底为 '-'。
+            $issuerName = $contract->issuer_id
+                ? ($characterNames[$contract->issuer_id] ?? 'Unknown (ID: ' . $contract->issuer_id . ')')
+                : null;
+            $assigneeName = $contract->assignee_id
+                ? ($characterNames[$contract->assignee_id] ?? 'Unknown (ID: ' . $contract->assignee_id . ')')
+                : null;
+            $acceptorName = $contract->acceptor_id
+                ? ($characterNames[$contract->acceptor_id] ?? 'Unknown (ID: ' . $contract->acceptor_id . ')')
+                : null;
+
+            foreach ($matchedItems as $item) {
+                // 违规粒度为一个 (contract_id, type_id) 一条记录。
+                // 若同一合同包含多种监控物品，将分别落库，便于后续按物品筛选和统计。
+                $violations[] = [
+                    'source_event_key' => $sourceEventKeyFactory->monitoredContract(
+                        $contract->contract_id,
+                        $item->type_id
+                    ),
+                    'source_reference' => 'contract:' . $contract->contract_id,
+                    'character_id'     => $contract->issuer_id,
+                    'character_name'   => $issuerName,
+                    // 接收方快照：合同 finished 时 acceptor 必为 character ID，对应 character_infos.name 取出的名字。
+                    // 与 character_id 一起用于查询层白名单软过滤（任一在白名单中则 UI 实时排除）。
+                    'counterparty_id'   => $contract->acceptor_id,
+                    'counterparty_name' => $acceptorName,
+                    'type_id'           => $item->type_id,
+                    'item_name'         => $monitoredTypeIds[$item->type_id],
+                    'amount'            => $amount,
+                    'violation_time'    => $completedAt->toDateTimeString(),
+                    'details'           => [
+                        'contract' => [
+                            'contract_id'    => $contract->contract_id,
+                            'type'           => $contract->type,
+                            'status'         => $contract->status,
+                            'issuer_id'      => $contract->issuer_id,
+                            'assignee_id'    => $contract->assignee_id,
+                            'acceptor_id'    => $contract->acceptor_id,
+                            'price'          => $contract->price,
+                            'reward'         => $contract->reward,
+                            'date_issued'    => $contract->date_issued,
+                            'date_completed' => $contract->date_completed,
+                            'title'          => $contract->title,
+                        ],
+                        'item' => [
+                            // 同 type_id 多 record 已聚合：quantity 是合计，record_ids 列出所有原始明细。
+                            'record_id'   => $item->record_id,
+                            'record_ids'  => $item->record_ids,
+                            'type_id'     => $item->type_id,
+                            'quantity'    => $item->quantity,
+                            'is_included' => $item->is_included,
+                        ],
+                        'parties' => [
+                            'issuer_name'   => $issuerName,
+                            'assignee_name' => $assigneeName,
+                            'acceptor_name' => $acceptorName,
+                        ],
+                    ],
+                    'audit_type'      => AuditType::Contracts->value,
+                    'contract_id'     => $contract->contract_id,
+                    // availability 快照：public / personal / corporation / alliance。
+                    // 用于 UI 来源列细分；details JSON 不再单独冗余存储。
+                    'contract_availability'      => $contract->availability,
+                    // 保存扫描时双方军团快照，供后续新页面或审计详情追溯当时判定依据。
+                    'character_corporation_id'   => $contract->issuer_corporation_id,
+                    'counterparty_corporation_id' => $acceptorCorp,
+                    'created_at'                 => now()->toDateTimeString(),
+                ];
+            }
+        }
+
+        // 本批次有违规记录才批量幂等写入，减少数据库往返次数并自动忽略重复 source_event_key。
+        if (!empty($violations)) {
+            $violationWriter->insertOrIgnore($violations);
         }
     }
 
