@@ -17,9 +17,14 @@ use Seat\SeatAuditMonitor\Jobs\AuditMemberContractsJob;
 use Seat\SeatAuditMonitor\Jobs\ResolveUnknownNamesJob;
 use Seat\SeatAuditMonitor\Models\AuditCorporation;
 use Seat\SeatAuditMonitor\Services\Audit\ScanProgressStore;
+use Seat\SeatAuditMonitor\Services\Audit\ItemNames;
 
 class CorporationAuditController extends Controller
 {
+    public function __construct(private readonly ItemNames $itemNames)
+    {
+    }
+
     /**
      * 显示固定军团的 2.0 审计记录。
      *
@@ -259,23 +264,30 @@ class CorporationAuditController extends Controller
 
             /** @var array<int, string> $itemNames */
             $itemNames = [];
-            // cursor() 逐行消费 PDO 结果，不将全量导出记录加载到 PHP 内存。合同物品名称只在
-            // 本次导出内缓存；每条记录只批量查询其尚未缓存的 type_id，避免按物品 N+1 查询。
-            foreach ($query->cursor() as $violation) {
-                $this->appendMissingItemNames($itemNames, $this->contractItemTypeIds($violation));
-                $record = $this->presentViolation($violation, $itemNames);
+            // 每次按 100 条快照收集尚未解析的物品，避免导出时每份合同再发一条查询。
+            foreach ($query->cursor()->chunk(100) as $chunk) {
+                $typeIds = [];
+                foreach ($chunk as $violation) {
+                    foreach ($this->contractItemTypeIds($violation) as $id) {
+                        $typeIds[$id] = $id;
+                    }
+                }
+                $this->appendMissingItemNames($itemNames, array_values($typeIds));
+                foreach ($chunk as $violation) {
+                    $record = $this->presentViolation($violation, $itemNames);
 
-                fputcsv($handle, array_map($this->csvCell(...), [
-                    $record->initiator_name,
-                    $this->corporationDisplay($record->initiator_corporation_name, $record->initiator_corporation_ticker, $record->initiator_corporation_id),
-                    $record->recipient_name,
-                    $this->corporationDisplay($record->recipient_corporation_name, $record->recipient_corporation_ticker, $record->recipient_corporation_id),
-                    $record->item_summary,
-                    $record->formatted_amount,
-                    $record->source_label . ($record->source_reference === null ? '' : '（' . $record->source_reference . '）'),
-                    $record->contract_id === null ? '' : '#' . $record->contract_id,
-                    $record->violation_time,
-                ]));
+                    fputcsv($handle, array_map($this->csvCell(...), [
+                        $record->initiator_name,
+                        $this->corporationDisplay($record->initiator_corporation_name, $record->initiator_corporation_ticker, $record->initiator_corporation_id),
+                        $record->recipient_name,
+                        $this->corporationDisplay($record->recipient_corporation_name, $record->recipient_corporation_ticker, $record->recipient_corporation_id),
+                        $record->item_summary,
+                        $record->formatted_amount,
+                        $record->source_label . ($record->source_reference === null ? '' : '（' . $record->source_reference . '）'),
+                        $record->contract_id === null ? '' : '#' . $record->contract_id,
+                        $record->violation_time,
+                    ]));
+                }
             }
 
             fclose($handle);
@@ -327,7 +339,7 @@ class CorporationAuditController extends Controller
         }
         if ($keyword !== '') {
             $like = '%' . $keyword . '%';
-            $query->where(function ($keywordQuery) use ($like) {
+            $query->where(function ($keywordQuery) use ($like, $auditType) {
                 $keywordQuery->where('seat_audit_violations.character_name', 'LIKE', $like)
                     ->orWhere('seat_audit_violations.counterparty_name', 'LIKE', $like)
                     ->orWhere('member_corp_info.name', 'LIKE', $like)
@@ -336,6 +348,9 @@ class CorporationAuditController extends Controller
                     ->orWhere('external_corp_info.name', 'LIKE', $like)
                     ->orWhere('external_corp_info.ticker', 'LIKE', $like)
                     ->orWhere('external_corp_un.name', 'LIKE', $like);
+                if ($auditType === AuditType::MemberContracts->value) {
+                    $this->itemNames->matchContract($keywordQuery, $like);
+                }
             });
         }
 
@@ -448,11 +463,7 @@ class CorporationAuditController extends Controller
             return;
         }
 
-        $resolved = DB::table('invTypes')
-            ->whereIn('typeID', $missingTypeIds)
-            ->pluck('typeName', 'typeID')
-            ->mapWithKeys(static fn ($name, $typeId): array => [(int) $typeId => (string) $name])
-            ->all();
+        $resolved = $this->itemNames->resolve($missingTypeIds);
 
         // 未在当前 SDE 中的 type ID 也缓存为空字符串，避免导出中相同未知 ID 重复查询。
         foreach ($missingTypeIds as $typeId) {

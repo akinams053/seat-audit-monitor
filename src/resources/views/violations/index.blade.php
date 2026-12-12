@@ -1,4 +1,4 @@
-{{-- src/resources/views/violations/index.blade.php --}}
+{{-- /var/www/seat/vendor/akinams053/seat-audit-monitor/src/resources/views/violations/index.blade.php --}}
 {{-- 违规记录列表视图：双方角色/双方军团/来源细分/Contract 详情 modal --}}
 {{-- 控制器变量：$violations / $startDate / $endDate / $auditType / $keyword --}}
 
@@ -62,10 +62,10 @@
                     </div>
                     {{-- 通用关键词：模糊匹配角色名（双方）和军团名/ticker（双方，仅合同行有值） --}}
                     <div class="form-group mr-3">
-                        <label for="keyword" class="mr-2">角色 / 军团</label>
+                        <label for="keyword" class="mr-2">关键词</label>
                         <input type="text" id="keyword" name="keyword"
                                class="form-control form-control-sm"
-                               placeholder="角色名 / 军团名 / ticker"
+                               placeholder="角色 / 军团 / ticker / 中英文物品名"
                                value="{{ $keyword ?? '' }}"
                                maxlength="100"
                                style="min-width: 200px;">
@@ -93,7 +93,7 @@
                         <br>审计类型：<strong>{{ $auditTypeLabels[$auditType] ?? $auditType }}</strong>
                     @endif
                     @if(!empty($keyword))
-                        <br>关键词包含：<strong>{{ $keyword }}</strong>（角色名 / 军团名 / ticker 任一字段命中）
+                        <br>关键词包含：<strong>{{ $keyword }}</strong>（角色 / 军团 / ticker / 中英文物品名 任一字段命中）
                     @endif
                     @if($startDate) 从 <strong>{{ $startDate }}</strong> @endif
                     @if($endDate) 至 <strong>{{ $endDate }}</strong> @endif
@@ -178,7 +178,7 @@
                                 'details'               => $v->details,
                                 'amount'                => $v->amount,
                                 'violation_time'        => $v->violation_time,
-                                'item_name'             => $v->item_name,
+                                'item_name'             => $v->display_item_name,
                                 'type_id'               => $v->type_id,
                                 'contract_id'           => $v->contract_id,
                                 'contract_availability' => $v->contract_availability,
@@ -222,7 +222,7 @@
                                 @endif
                             </td>
                             {{-- 物品 --}}
-                            <td>{{ $v->item_name }}</td>
+                            <td>{{ $v->display_item_name }}</td>
                             {{-- 金额 --}}
                             <td>
                                 {{ number_format($v->amount, 2) }}

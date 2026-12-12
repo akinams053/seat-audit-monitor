@@ -2,7 +2,7 @@
 
 Eve SeAT 5.x 的经济审计与只读令牌审查插件。它提供旧版市场/合同审计、固定军团审查，以及不接触授权秘密的令牌状态投影。
 
-> **当前正式版本：[`2.2.2`](CHANGELOG.md#222---2026-12-12)**。本版支持捐款分批续扫、重复启动保护与合同待查复核。恢复扫描前请执行插件迁移；完整变更见 [CHANGELOG](CHANGELOG.md)。
+> **当前正式版本：[`2.2.3`](CHANGELOG.md#223---2026-12-12)**。本版支持可选的中文物品显示、双语搜索和本地化 CSV 导出。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
 ## 支持范围
 
@@ -27,7 +27,7 @@ Eve SeAT 5.x 的经济审计与只读令牌审查插件。它提供旧版市场/
 
 ```bash
 cd <seat-dir>
-sudo -u <web-user> composer require akinams053/seat-audit-monitor:2.2.2 --update-with-dependencies
+sudo -u <web-user> composer require akinams053/seat-audit-monitor:2.2.3 --update-with-dependencies
 sudo -u <web-user> php artisan migrate --path=vendor/akinams053/seat-audit-monitor/src/database/migrations
 sudo -u <web-user> php artisan config:clear
 sudo -u <web-user> php artisan route:clear

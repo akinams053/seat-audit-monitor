@@ -1,4 +1,4 @@
-{{-- src/resources/views/corporation-audit/index.blade.php --}}
+{{-- /var/www/seat/vendor/akinams053/seat-audit-monitor/src/resources/views/corporation-audit/index.blade.php --}}
 {{-- 固定军团 98588384 的 2.0 审计结果页：以交易双方视角展示 Donation 与成员低价合同。 --}}
 
 @extends('web::layouts.grids.12')
@@ -75,9 +75,9 @@
                             <input type="date" id="end_date" name="end_date" class="form-control form-control-sm" value="{{ $endDate ?? '' }}">
                         </div>
                         <div class="form-group mr-3">
-                            <label for="keyword" class="mr-2">角色 / 军团</label>
+                            <label for="keyword" class="mr-2">关键词</label>
                             <input type="text" id="keyword" name="keyword" class="form-control form-control-sm"
-                                   value="{{ $keyword ?? '' }}" maxlength="100" placeholder="角色名 / 军团名 / ticker">
+                                   value="{{ $keyword ?? '' }}" maxlength="100" placeholder="{{ $auditType === 'member_contracts' ? '角色 / 军团 / ticker / 中英文物品名' : '角色 / 军团 / ticker' }}">
                         </div>
                         <button type="submit" class="btn btn-sm btn-primary mr-2"><i class="fas fa-filter"></i> 筛选</button>
                         <a href="{{ route('seat-audit.corporation-audit.index', ['audit_type' => $auditType]) }}" class="btn btn-sm btn-secondary"><i class="fas fa-times"></i> 清除</a>

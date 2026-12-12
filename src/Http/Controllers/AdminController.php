@@ -1,6 +1,6 @@
 <?php
 
-// src/Http/Controllers/AdminController.php
+// /var/www/seat/vendor/akinams053/seat-audit-monitor/src/Http/Controllers/AdminController.php
 // 管理控制器，处理监控物品和白名单的增删查操作，以及前端自动补全 API
 
 namespace Seat\SeatAuditMonitor\Http\Controllers;
@@ -8,19 +8,25 @@ namespace Seat\SeatAuditMonitor\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Seat\SeatAuditMonitor\Services\Audit\ItemNames;
 
 class AdminController extends Controller
 {
+    public function __construct(private readonly ItemNames $itemNames)
+    {
+    }
+
     /**
      * 显示监控物品管理页面
      */
     public function items()
     {
-        $items = DB::table('seat_audit_monitor_items')
-            ->orderBy('item_name')
-            ->get();
+        $query = DB::table('seat_audit_monitor_items')->select('seat_audit_monitor_items.*');
+        $this->itemNames->withSnapshotName($query, 'seat_audit_monitor_items');
+        $items = $query->orderBy('display_item_name')->get();
 
         return view('seat-audit-monitor::admin.items', compact('items'));
     }
@@ -55,7 +61,7 @@ class AdminController extends Controller
         ]);
 
         return redirect()->route('seat-audit.admin.items')
-            ->with('success', '监控物品已添加：' . $type->typeName);
+            ->with('success', '监控物品已添加：' . ($this->itemNames->resolve([$type->typeID])[$type->typeID] ?? $type->typeName));
     }
 
     /**
@@ -277,6 +283,14 @@ class AdminController extends Controller
      */
     public function getItemName(Request $request)
     {
+        // 搜索与按 ID 预览均只访问本地 SDE。添加时依然由服务端取标准英文名称。
+        if ($request->has('q')) {
+            abort_if(Gate::denies('seat-audit-monitor.admin'), 403);
+            $term = trim((string) $request->query('q'));
+
+            return response()->json($term === '' ? [] : $this->itemNames->suggestions(mb_substr($term, 0, 100)));
+        }
+
         $typeId = $request->input('type_id');
 
         if (!$typeId) {
@@ -291,6 +305,6 @@ class AdminController extends Controller
             return response()->json(['error' => '未找到该物品 ID'], 404);
         }
 
-        return response()->json(['typeName' => $type->typeName]);
+        return response()->json(['typeName' => $this->itemNames->resolve([(int) $typeId])[(int) $typeId] ?? $type->typeName]);
     }
 }

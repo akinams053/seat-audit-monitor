@@ -6,6 +6,17 @@
 
 暂无未发布变更。
 
+## [2.2.3] - 2026-12-12
+
+### Added
+
+- 简体中文界面可选复用本地 Fitting 物品词典，覆盖监控物品、旧钱包与合同、成员合同摘要和详情、CSV。没有词典或译名时沿用原快照或英文 SDE。
+- 监控管理支持按中英文选取物品。审计关键词同时查找中英文物品名，成员合同按完整快照匹配，不限于摘要。
+
+### Changed
+
+- 旧审计列表和导出共用查询；成员合同导出分批读取物品名。无新增迁移，不改写审计快照。
+
 ## [2.2.2] - 2026-12-12
 
 ### Fixed
@@ -58,7 +69,8 @@
 - 扩展审计权限，使查看和管理职责分离；
 - 为军团审计引入独立 cursor、幂等来源事件键与受审军团配置。
 
-[Unreleased]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.2...HEAD
+[Unreleased]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.3...HEAD
+[2.2.3]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.2...2.2.3
 [2.2.2]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.1...2.2.2
 [2.2.1]: https://github.com/akinams053/seat-audit-monitor/compare/2.2.0...2.2.1
 [2.2.0]: https://github.com/akinams053/seat-audit-monitor/compare/2.1.1...2.2.0

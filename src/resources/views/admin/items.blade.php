@@ -1,4 +1,4 @@
-{{-- src/resources/views/admin/items.blade.php --}}
+{{-- /var/www/seat/vendor/akinams053/seat-audit-monitor/src/resources/views/admin/items.blade.php --}}
 {{-- 监控物品管理视图，输入 type_id 后自动查询物品名称 --}}
 
 @extends('web::layouts.grids.12')
@@ -22,6 +22,13 @@
             <div class="card-body">
                 <form method="POST" action="{{ route('seat-audit.admin.items.store') }}">
                     @csrf
+                    <div class="form-group">
+                        <label for="audit-item-search">按名称查找物品</label>
+                        <input class="form-control" type="search" id="audit-item-search" autocomplete="off"
+                               maxlength="100" placeholder="输入中文或英文名，或直接在下方填写物品 ID">
+                        <select id="audit-item-matches" class="form-control mt-1" aria-label="匹配的物品" hidden></select>
+                        <small id="audit-search-status" role="status" class="form-text text-muted"></small>
+                    </div>
                     <div class="form-row">
                         <div class="form-group col-md-4">
                             <label>Eve 物品 ID (type_id)</label>
@@ -68,7 +75,7 @@
                         @foreach($items as $item)
                         <tr>
                             <td>{{ $item->type_id }}</td>
-                            <td>{{ $item->item_name }}</td>
+                            <td>{{ $item->display_item_name }}</td>
                             <td>
                                 <form method="POST"
                                       action="{{ route('seat-audit.admin.items.destroy', $item->id) }}"
@@ -102,11 +109,42 @@ $(function() {
     var nameDisplay = $('#item-name-display');
     var statusText = $('#item-name-status');
     var debounceTimer = null;
+    var search = $('#audit-item-search'), matches = $('#audit-item-matches');
+    var hint = $('#audit-search-status'), pendingSearch, lookup;
+    var endpoint = @json(route('seat-audit.api.item-name'));
+    // 选择明确的 ID 后才能提交；不用输入的物品名称替代审计快照。
+    search.on('input', function () {
+        clearTimeout(pendingSearch);
+        var term = search.val().trim();
+        matches.prop('hidden', true).empty();
+        typeIdInput.val('').trigger('input');
+        hint.text(term ? '正在查找…' : '');
+        if (!term) return;
+        pendingSearch = setTimeout(function () {
+            $.getJSON(endpoint, {q: term}).done(function (rows) {
+                if (search.val().trim() !== term) return;
+                if (!rows.length) { hint.text('未找到匹配物品，可直接填写 ID。'); return; }
+                matches.empty().append(new Option('请选择匹配的物品', ''));
+                rows.forEach(function (row) {
+                    var label = row.chinese && row.chinese !== row.typeName ? row.chinese + ' / ' + row.typeName : row.typeName;
+                    matches.append(new Option(label + ' (#' + row.typeID + ')', row.typeID));
+                });
+                matches.prop('hidden', false);
+                hint.text(rows.length === 20 ? '仅显示前 20 项，请按 ID 确认。' : '请从列表中选择物品。');
+            }).fail(function () {
+                if (search.val().trim() === term) hint.text('查询失败，请稍后再试。');
+            });
+        }, 350);
+    });
+    matches.on('change', function () {
+        typeIdInput.val(matches.val()).trigger('input');
+    });
 
     // type_id 输入变化时自动查询物品名称（防抖 500ms）
     typeIdInput.on('input', function() {
         var typeId = $(this).val().trim();
         clearTimeout(debounceTimer);
+        if (lookup) lookup.abort();
 
         if (!typeId || typeId < 1) {
             nameDisplay.val('');
@@ -119,7 +157,7 @@ $(function() {
         nameDisplay.val('');
 
         debounceTimer = setTimeout(function() {
-            $.getJSON('{{ route("seat-audit.api.item-name") }}', { type_id: typeId })
+            lookup = $.getJSON(endpoint, { type_id: typeId })
                 .done(function(data) {
                     nameDisplay.val(data.typeName);
                     statusText.text('已找到物品').removeClass('text-muted text-danger').addClass('text-success').show();

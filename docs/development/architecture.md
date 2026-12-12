@@ -85,3 +85,7 @@
 - 使用 `mergeConfigFrom()` 合并侧边栏配置；
 - Laravel 10 中不可使用 `dispatch_now()`；
 - 对新数据源、表字段或 SeAT 依赖升级，应先执行 schema/索引 preflight，再修改查询或扫描逻辑。
+
+## 物品名称（2.2.3）
+
+`ItemNames` 按请求探测可选表 `crypta_tech_seat_translations`，只匹配 `invTypes`、`zh-CN` 和数值类型 ID。旧审计展示列回退到原有 `item_name`，成员合同取当前英文 SDE。数据只读，插件不依赖 Fitting 的 PHP 类。中英文关键词条件在原有权限、日期和白名单条件之内。成员合同通过 `JSON_TABLE` 从 `details.items` 取 ID，以 `EXISTS` 匹配，要求 MariaDB 10.6+ 或支持该函数的 MySQL 8.0；同一份合同不会因多个物品命中重复出现。
